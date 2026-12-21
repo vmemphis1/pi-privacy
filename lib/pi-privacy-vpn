@@ -1,0 +1,457 @@
+#!/usr/bin/env bash
+# Pi Privacy VPN helper. nordvpn.sh and mullvad.sh install this as
+# /usr/local/sbin/pi-privacy-vpn. It runs as root and keeps the VPN, the kill
+# switch and Tailscale working together.
+#
+#   pi-privacy-vpn status       show how everything is doing
+#   pi-privacy-vpn watchdog     run every 2 minutes by pi-privacy-watchdog.timer
+#   pi-privacy-vpn rollback     undo an unfinished setup (run by a safety timer)
+#   pi-privacy-vpn notice       print the message shown when you log in
+
+set -uo pipefail
+
+CONF_DIR=/etc/pi-privacy
+CONF=${CONF_DIR}/vpn.conf
+KILLSWITCH_NFT=${CONF_DIR}/killswitch.nft
+KILLSWITCH_UNIT=/etc/systemd/system/pi-privacy-killswitch.service
+MULLVAD_RELAYS=${CONF_DIR}/mullvad-relays.json
+MULLVAD_DEVICE=${CONF_DIR}/mullvad-device
+MULLVAD_MARK=0xca6c      # mullvad.sh gives Mullvad's own packets this mark
+MULLVAD_TABLE=51820
+WG_CONF=/etc/wireguard/mullvad.conf
+STATE_DIR=/var/lib/pi-privacy
+NOTICE=${STATE_DIR}/notice
+STOPPED=${STATE_DIR}/stopped-by-watchdog
+RUN_DIR=/run/pi-privacy
+TS_BYPASS_MARK=0x80000   # Tailscale marks its own packets with this
+
+PROVIDER='' IFACE='' LOCATION='' SCRIPT=''
+load_conf() {
+  local key value
+  [[ -r ${CONF} ]] || return 0
+  while IFS='=' read -r key value; do
+    value=${value%\"}; value=${value#\"}
+    case ${key} in
+      PROVIDER) PROVIDER=${value} ;;
+      IFACE) IFACE=${value} ;;
+      LOCATION) LOCATION=${value} ;;
+      SCRIPT) SCRIPT=${value} ;;
+    esac
+  done < "${CONF}"
+}
+load_conf
+
+provider_name() {
+  case ${PROVIDER} in nordvpn) echo NordVPN ;; mullvad) echo Mullvad ;; *) echo "the VPN" ;; esac
+}
+
+# --------------------------------------------------------------- the VPN --
+vpn_connected() {
+  case ${PROVIDER} in
+    nordvpn) grep -q '^Status: Connected' <<<"$(nordvpn status 2>/dev/null)" ;;
+    mullvad) ip link show mullvad >/dev/null 2>&1 ;;
+    *) return 1 ;;
+  esac
+}
+
+vpn_up() {
+  case ${PROVIDER} in
+    nordvpn) if [[ -n ${LOCATION} ]]; then nordvpn connect "${LOCATION}"; else nordvpn connect; fi ;;
+    mullvad) systemctl restart wg-quick@mullvad ;;
+  esac
+}
+
+vpn_down() {
+  case ${PROVIDER} in
+    nordvpn) nordvpn disconnect >/dev/null 2>&1 || true ;;
+    mullvad) systemctl stop wg-quick@mullvad >/dev/null 2>&1 || true; mullvad_clear_rules ;;
+  esac
+}
+
+# Removes Mullvad's routing rules if they were left behind.
+mullvad_clear_rules() {
+  if grep -q "lookup ${MULLVAD_TABLE}" <<<"$(ip -4 rule show pref 32765 2>/dev/null)"; then
+    ip -4 rule del pref 32765 2>/dev/null || true
+    if grep -q 'suppress_prefixlength 0' <<<"$(ip -4 rule show pref 32764 2>/dev/null)"; then
+      ip -4 rule del pref 32764 2>/dev/null || true
+    fi
+  fi
+  ip -4 route flush table "${MULLVAD_TABLE}" 2>/dev/null || true
+}
+
+vpn_autostart() {
+  local out
+  case ${PROVIDER}:$1 in
+    nordvpn:on)
+      nordvpn set autoconnect off >/dev/null 2>&1 || true
+      if ! out=$(nordvpn set autoconnect on ${LOCATION:+"${LOCATION}"} 2>&1); then
+        echo "${out}"
+        return 1
+      fi ;;
+    nordvpn:off) nordvpn set autoconnect off >/dev/null 2>&1 || true ;;
+    mullvad:on) systemctl enable wg-quick@mullvad >/dev/null 2>&1 ;;
+    mullvad:off) systemctl disable wg-quick@mullvad >/dev/null 2>&1 || true ;;
+  esac
+}
+
+# Prints "City, Country" if the Pi's traffic leaves through the VPN, using the
+# provider's own check. Fails if it doesn't, or if the check can't be reached.
+vpn_location() {
+  local url field
+  case ${PROVIDER} in
+    nordvpn) url=https://api.nordvpn.com/v1/helpers/ips/insights; field=protected ;;
+    mullvad) url=https://am.i.mullvad.net/json; field=mullvad_exit_ip ;;
+    *) return 1 ;;
+  esac
+  curl -4 -fsS --max-time 15 "${url}" 2>/dev/null | python3 -I -c '
+import json, re, sys
+try:
+    d = json.load(sys.stdin)
+except ValueError:
+    sys.exit(1)
+if not isinstance(d, dict) or d.get(sys.argv[1]) is not True:
+    sys.exit(1)
+names = [re.sub(r"[^\w .()-]", "", str(d.get(k) or ""))[:40].strip() for k in ("city", "country")]
+print(", ".join(n for n in names if n) or "a VPN server")
+' "${field}"
+}
+
+# ------------------------------------------------------------- Tailscale --
+# Prints online, offline (running but can't reach Tailscale's servers) or
+# other (logged out, stopped, or not installed).
+tailscale_state() {
+  tailscale status --json --peers=false 2>/dev/null | python3 -I -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except ValueError:
+    print("other"); sys.exit()
+if d.get("BackendState") != "Running":
+    print("other")
+elif (d.get("Self") or {}).get("Online"):
+    print("online")
+else:
+    print("offline")
+' || echo other
+}
+
+tailscale_peer_ip() {
+  tailscale status --json 2>/dev/null | python3 -I -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except ValueError:
+    sys.exit(1)
+for p in (d.get("Peer") or {}).values():
+    for ip in p.get("TailscaleIPs") or []:
+        if "." in ip:
+            print(ip); sys.exit()
+sys.exit(1)'
+}
+
+# Can the Pi reach the internet directly, outside the tunnel? Uses Mullvad's
+# own packet mark, which skips the tunnel's routing.
+direct_internet_ok() {
+  python3 -I -c '
+import socket, sys
+for host in ("1.1.1.1", "9.9.9.9"):
+    s = socket.socket()
+    s.settimeout(5)
+    try:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_MARK, int(sys.argv[1], 16))
+        s.connect((host, 443))
+        sys.exit(0)
+    except OSError:
+        pass
+    finally:
+        s.close()
+sys.exit(1)' "${MULLVAD_MARK}"
+}
+
+# ---------------------------------------------------------------- routing --
+route_dev() { ip -o route get "$@" 2>/dev/null | grep -o ' dev [^ ]*' | head -n1 | cut -d' ' -f3; }
+
+# Checks the three routing decisions everything depends on. Prints a line for
+# each problem and fails if there is one.
+routes_ok() {
+  local bad=0 dev peer
+  peer=$(tailscale_peer_ip) || peer=
+  dev=$(route_dev 1.1.1.1 from "${peer:-100.64.0.99}" iif tailscale0)
+  if [[ ${dev} != "${IFACE}" ]]; then
+    echo "Traffic from devices using the exit node would leave through ${dev:-nowhere} instead of ${IFACE}."
+    bad=1
+  fi
+  dev=$(route_dev 1.1.1.1 mark "${TS_BYPASS_MARK}")
+  if [[ -z ${dev} || ${dev} == "${IFACE}" ]]; then
+    echo "Tailscale's own connection would go into the VPN (${dev:-no route})."
+    bad=1
+  fi
+  if [[ -n ${peer} ]]; then
+    dev=$(route_dev "${peer}")
+    if [[ ${dev} != tailscale0 ]]; then
+      echo "Replies to your other Tailscale devices would leave through ${dev:-nowhere} instead of tailscale0."
+      bad=1
+    fi
+  fi
+  return "${bad}"
+}
+
+# ------------------------------------------------------------ kill switch --
+killswitch_on() {
+  [[ -n ${IFACE} ]] || { echo "No VPN is set up."; return 1; }
+  install -d -m 755 "${CONF_DIR}"
+  cat > "${KILLSWITCH_NFT}.tmp" <<EOF
+#!/usr/sbin/nft -f
+# Pi Privacy kill switch. Traffic that devices send through this Pi as their
+# Tailscale exit node may only leave through the VPN (${IFACE}). If the VPN is
+# down, that traffic is refused instead of going out through the local network.
+table inet pi_privacy
+delete table inet pi_privacy
+table inet pi_privacy {
+	chain forward {
+		type filter hook forward priority filter - 10; policy accept;
+		iifname "tailscale0" oifname != { "${IFACE}", "tailscale0" } counter reject with icmpx type admin-prohibited comment "exit node traffic only leaves through the VPN"
+	}
+}
+EOF
+  mv "${KILLSWITCH_NFT}.tmp" "${KILLSWITCH_NFT}"
+  cat > "${KILLSWITCH_UNIT}" <<'EOF'
+[Unit]
+Description=Pi Privacy kill switch (exit node traffic only leaves through the VPN)
+DefaultDependencies=no
+Wants=network-pre.target
+After=local-fs.target
+Before=network-pre.target tailscaled.service shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/pi-privacy/killswitch.nft
+ExecStop=-/usr/sbin/nft delete table inet pi_privacy
+
+[Install]
+WantedBy=sysinit.target
+EOF
+  systemctl daemon-reload
+  systemctl enable pi-privacy-killswitch.service >/dev/null 2>&1
+  systemctl restart pi-privacy-killswitch.service && killswitch_loaded
+}
+
+killswitch_off() {
+  systemctl disable --now pi-privacy-killswitch.service >/dev/null 2>&1 || true
+  nft delete table inet pi_privacy >/dev/null 2>&1 || true
+  rm -f "${KILLSWITCH_UNIT}" "${KILLSWITCH_NFT}"
+  systemctl daemon-reload
+}
+
+killswitch_loaded() { nft list table inet pi_privacy >/dev/null 2>&1; }
+
+killswitch_blocked() {
+  nft list table inet pi_privacy 2>/dev/null | grep -o 'packets [0-9]*' | head -n1 | cut -d' ' -f2
+}
+
+# ---------------------------------------------------------------- Mullvad --
+handshake_age() {
+  local last
+  last=$(wg show mullvad latest-handshakes 2>/dev/null | awk 'NR==1 {print $2}')
+  [[ -n ${last} && ${last} != 0 ]] || { echo never; return; }
+  echo $(( $(date +%s) - last ))
+}
+
+# Moves to another Mullvad server in the same location.
+mullvad_switch_server() {
+  local current next host key addr
+  [[ -r ${MULLVAD_RELAYS} && -r ${WG_CONF} ]] || return 1
+  current=$(awk -F' = ' '/^PublicKey/ {print $2}' "${WG_CONF}")
+  next=$(python3 -I - "${MULLVAD_RELAYS}" "${current}" <<'PY'
+import json, random, sys
+with open(sys.argv[1]) as f:
+    relays = json.load(f)
+others = [r for r in relays if r["public_key"] != sys.argv[2]] or relays
+r = random.choices(others, weights=[max(1, int(r.get("weight") or 1)) for r in others])[0]
+print(r["hostname"], r["public_key"], r["ipv4"])
+PY
+) || return 1
+  read -r host key addr <<<"${next}"
+  [[ -n ${host} && -n ${key} && -n ${addr} ]] || return 1
+  sed -i -e "s|^PublicKey = .*|PublicKey = ${key}|" \
+         -e "s|^Endpoint = .*|Endpoint = ${addr}:51820|" \
+         -e "s|^# Server: .*|# Server: ${host}|" "${WG_CONF}"
+  echo "Switched to Mullvad server ${host}."
+  systemctl restart wg-quick@mullvad
+}
+
+mullvad_check_server() {
+  local age count
+  age=$(handshake_age)
+  if [[ ${age} != never ]] && (( age < 300 )); then
+    rm -f "${RUN_DIR}/stale-count"
+    return 0
+  fi
+  direct_internet_ok || return 0   # the internet is down, not the server
+  count=$(( $(cat "${RUN_DIR}/stale-count" 2>/dev/null || echo 0) + 1 ))
+  echo "${count}" > "${RUN_DIR}/stale-count"
+  (( count >= 3 )) || return 0
+  rm -f "${RUN_DIR}/stale-count"
+  echo "The Mullvad server stopped answering. Trying another one."
+  mullvad_switch_server
+}
+
+# --------------------------------------------------------------- notices --
+set_notice() { install -d -m 755 "${STATE_DIR}"; printf '%s\n' "$*" > "${NOTICE}"; }
+
+notice() { [[ -s ${NOTICE} ]] && cat "${NOTICE}"; return 0; }
+
+script_cmd() { echo "bash ${SCRIPT:-~/pi-privacy/${PROVIDER}.sh}"; }
+
+# --------------------------------------------------------------- actions --
+watchdog() {
+  local ts count _
+  [[ -n ${PROVIDER} ]] || return 0
+  [[ -e ${STOPPED} ]] && return 0
+  install -d -m 700 "${RUN_DIR}"
+  ts=$(tailscale_state)
+  if [[ ${ts} == online ]]; then
+    rm -f "${RUN_DIR}/offline-count"
+    [[ ${PROVIDER} == mullvad ]] && mullvad_check_server
+    return 0
+  fi
+  [[ ${ts} == offline ]] || return 0     # logged out or stopped: not a network problem
+  vpn_connected || return 0
+  vpn_location >/dev/null || return 0    # the VPN can't reach the internet either: an outage
+  count=$(( $(cat "${RUN_DIR}/offline-count" 2>/dev/null || echo 0) + 1 ))
+  echo "${count}" > "${RUN_DIR}/offline-count"
+  echo "Tailscale is offline while $(provider_name) works (check ${count} of 5)."
+  (( count >= 5 )) || return 0
+  rm -f "${RUN_DIR}/offline-count"
+  echo "Turning $(provider_name) off to see if it is stopping Tailscale."
+  vpn_down
+  for _ in $(seq 24); do
+    [[ $(tailscale_state) == online ]] && break
+    sleep 5
+  done
+  if [[ $(tailscale_state) == online ]]; then
+    vpn_autostart off
+    install -d -m 755 "${STATE_DIR}"
+    touch "${STOPPED}"
+    set_notice "$(provider_name) was switched off on $(date '+%-d %b %Y at %H:%M') because Tailscale couldn't connect while it was on. Devices using this Pi as their exit node are blocked until this is fixed, so nothing leaks. To try again run: $(script_cmd). To stop using $(provider_name) run: $(script_cmd) remove"
+    echo "Tailscale came back with $(provider_name) off, so it stays off."
+  else
+    echo "Tailscale is still offline with $(provider_name) off, so that isn't the cause. Turning it back on."
+    vpn_up
+  fi
+}
+
+# Puts the Pi back to how it was before the VPN was set up.
+undo() {
+  systemctl disable --now pi-privacy-watchdog.timer >/dev/null 2>&1 || true
+  vpn_autostart off
+  vpn_down
+  killswitch_off
+}
+
+# Puts back vpn.conf from before the setup started, or removes it if there
+# was none. Run after undo, which still needs the new one.
+restore_conf() {
+  if [[ -f ${CONF}.previous ]]; then
+    mv -f "${CONF}.previous" "${CONF}"
+  else
+    rm -f "${CONF}"
+  fi
+}
+
+rollback() {
+  echo "The $(provider_name) setup didn't finish in time, so it is being undone."
+  undo
+  restore_conf
+  set_notice "The $(provider_name) setup was undone on $(date '+%-d %b %Y at %H:%M') because it didn't finish, probably because the connection to the Pi dropped. $(provider_name) is off and the kill switch is removed, so devices using this Pi as their exit node are not going through $(provider_name). To try again run: $(script_cmd)"
+}
+
+status() {
+  local ts loc blocked age peer
+  printf '\n'
+  if [[ -z ${PROVIDER} ]]; then
+    echo "VPN:          not set up"
+  elif vpn_connected; then
+    if loc=$(vpn_location); then
+      echo "VPN:          $(provider_name), connected. Your traffic leaves from ${loc}."
+    else
+      echo "VPN:          $(provider_name), connected, but its own check didn't confirm traffic goes through it."
+    fi
+  else
+    echo "VPN:          $(provider_name), not connected"
+  fi
+  if [[ ${PROVIDER} == mullvad ]]; then
+    if [[ -r ${MULLVAD_DEVICE} ]]; then
+      echo "Mullvad name: $(sed -n 's/^NAME=//p' "${MULLVAD_DEVICE}") (how this Pi appears in your Mullvad account)"
+    fi
+    age=$(handshake_age)
+    if [[ ${age} == never ]]; then
+      echo "Mullvad link: no contact with the server yet"
+    else
+      echo "Mullvad link: last contact with the server ${age} seconds ago ($(awk '/^# Server:/ {print $3}' "${WG_CONF}" 2>/dev/null))"
+    fi
+  fi
+  ts=$(tailscale_state)
+  case ${ts} in
+    online) echo "Tailscale:    online" ;;
+    offline) echo "Tailscale:    can't reach Tailscale's servers" ;;
+    *) echo "Tailscale:    not running or signed out" ;;
+  esac
+  if killswitch_loaded; then
+    blocked=$(killswitch_blocked)
+    echo "Kill switch:  on (has blocked ${blocked:-0} packets since the Pi started)"
+  else
+    echo "Kill switch:  off"
+  fi
+  if [[ -n ${IFACE} ]] && vpn_connected; then
+    if routes_ok >/dev/null; then
+      echo "Routing:      exit node traffic goes through ${IFACE}, Tailscale stays outside the VPN"
+    else
+      echo "Routing:      problem found"
+      routes_ok | sed 's/^/              /'
+    fi
+  elif [[ -n ${PROVIDER} ]] && killswitch_loaded; then
+    echo "Exit node:    blocked by the kill switch until $(provider_name) connects"
+  elif [[ -n ${PROVIDER} ]]; then
+    echo "Exit node:    not going through $(provider_name)"
+  fi
+  if systemctl is-enabled pi-privacy-watchdog.timer >/dev/null 2>&1; then
+    echo "Watchdog:     on"
+  else
+    echo "Watchdog:     off"
+  fi
+  if grep -q forward-tls-upstream /etc/unbound/unbound.conf.d/pi-hole.conf 2>/dev/null; then
+    echo "DNS lookups:  Unbound, encrypted to Quad9"
+  elif grep -q '^    forward-addr: 9.9.9.9$' /etc/unbound/unbound.conf.d/pi-hole.conf 2>/dev/null; then
+    echo "DNS lookups:  Unbound, unencrypted to Quad9"
+  elif [[ -f /etc/unbound/unbound.conf.d/pi-hole.conf ]]; then
+    echo "DNS lookups:  Unbound, straight to the root DNS servers"
+  fi
+  if [[ -s ${NOTICE} ]]; then
+    printf '\nNote: %s\n' "$(cat "${NOTICE}")"
+  fi
+  printf '\n'
+}
+
+[[ ${EUID} -eq 0 ]] || { echo "Run this with sudo." >&2; exit 1; }
+case ${1:-status} in
+  status) status ;;
+  watchdog) watchdog ;;
+  rollback) rollback ;;
+  undo) undo ;;
+  restore-conf) restore_conf ;;
+  notice) notice ;;
+  clear-notice) rm -f "${NOTICE}" "${STOPPED}" ;;
+  connected) vpn_connected ;;
+  up) vpn_up ;;
+  down) vpn_down ;;
+  autostart) vpn_autostart "${2:?on or off}" ;;
+  location) vpn_location ;;
+  tailscale) tailscale_state ;;
+  routes) routes_ok ;;
+  killswitch) case ${2:-} in on) killswitch_on ;; off) killswitch_off ;; *) killswitch_loaded ;; esac ;;
+  switch-server) mullvad_switch_server ;;
+  *) echo "Unknown command: $1" >&2; exit 2 ;;
+esac
