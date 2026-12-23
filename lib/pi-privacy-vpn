@@ -5,7 +5,7 @@
 #
 #   pi-privacy-vpn status       show how everything is doing
 #   pi-privacy-vpn watchdog     run every 2 minutes by pi-privacy-watchdog.timer
-#   pi-privacy-vpn rollback     undo an unfinished setup (run by a safety timer)
+#   pi-privacy-vpn rollback     stop an unfinished setup, keeping protection
 #   pi-privacy-vpn notice       print the message shown when you log in
 
 set -uo pipefail
@@ -23,6 +23,7 @@ STATE_DIR=/var/lib/pi-privacy
 NOTICE=${STATE_DIR}/notice
 STOPPED=${STATE_DIR}/stopped-by-watchdog
 RUN_DIR=/run/pi-privacy
+PENDING=${RUN_DIR}/setup-pending
 TS_BYPASS_MARK=0x80000   # Tailscale marks its own packets with this
 
 PROVIDER='' IFACE='' LOCATION='' SCRIPT=''
@@ -197,58 +198,135 @@ routes_ok() {
 }
 
 # ------------------------------------------------------------ kill switch --
+# Install whole files. A power loss or failed write must not truncate the
+# rules or a systemd unit that a working setup needs on its next boot.
+write_file() {
+  cat > "$1.tmp" && mv -f "$1.tmp" "$1"
+}
+
 killswitch_on() {
-  [[ -n ${IFACE} ]] || { echo "No VPN is set up."; return 1; }
-  install -d -m 755 "${CONF_DIR}"
-  cat > "${KILLSWITCH_NFT}.tmp" <<EOF
+  local unbound pihole service dir
+  case ${PROVIDER}:${IFACE} in
+    nordvpn:nordlynx | mullvad:mullvad) ;;
+    *) echo "No valid VPN configuration."; return 1 ;;
+  esac
+  unbound=$(id -u unbound) && pihole=$(id -u pihole) || return 1
+  [[ ${unbound} != 0 && ${pihole} != 0 ]] || return 1
+
+  # One nft transaction, including on reload. Never flush the running table
+  # in a separate command. Interface names work even before the tunnel exists.
+  cat > "${KILLSWITCH_NFT}.new" <<EOF || return 1
 #!/usr/sbin/nft -f
-# Pi Privacy kill switch. Traffic that devices send through this Pi as their
-# Tailscale exit node may only leave through the VPN (${IFACE}). If the VPN is
-# down, that traffic is refused instead of going out through the local network.
 table inet pi_privacy
 delete table inet pi_privacy
 table inet pi_privacy {
 	chain forward {
 		type filter hook forward priority filter - 10; policy accept;
-		iifname "tailscale0" oifname != { "${IFACE}", "tailscale0" } counter reject with icmpx type admin-prohibited comment "exit node traffic only leaves through the VPN"
+		iifname "tailscale0" oifname "tailscale0" return
+		iifname "tailscale0" meta nfproto ipv4 oifname "${IFACE}" return
+		iifname "tailscale0" counter drop
+	}
+
+	# Pi-hole -> local Unbound is fine. Upstream DNS (including Quad9
+	# over TLS) originates here, so the forward chain never sees it.
+	# Leave the Pi's own resolver and Tailscale's control traffic alone.
+	chain output {
+		type filter hook output priority filter - 10; policy accept;
+		oifname "lo" return
+		meta nfproto ipv4 oifname "${IFACE}" return
+		meta skuid { ${unbound}, ${pihole} } meta l4proto { tcp, udp } th dport { 53, 853 } counter drop
 	}
 }
 EOF
-  mv "${KILLSWITCH_NFT}.tmp" "${KILLSWITCH_NFT}"
-  cat > "${KILLSWITCH_UNIT}" <<'EOF'
+  nft -c -f "${KILLSWITCH_NFT}.new" || return 1
+  mv -f "${KILLSWITCH_NFT}.new" "${KILLSWITCH_NFT}" || return 1
+  nft -f "${KILLSWITCH_NFT}" || return 1
+
+  # No ExecStop. Even stopping this unit must leave the rules in place.
+  write_file "${KILLSWITCH_UNIT}" <<'EOF' || return 1
 [Unit]
-Description=Pi Privacy kill switch (exit node traffic only leaves through the VPN)
+Description=Pi Privacy VPN kill switch
 DefaultDependencies=no
 Wants=network-pre.target
-After=local-fs.target
-Before=network-pre.target tailscaled.service shutdown.target
+After=local-fs.target nftables.service
+Before=network-pre.target shutdown.target
 Conflicts=shutdown.target
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
 ExecStart=/usr/sbin/nft -f /etc/pi-privacy/killswitch.nft
-ExecStop=-/usr/sbin/nft delete table inet pi_privacy
+ExecReload=/usr/sbin/nft -f /etc/pi-privacy/killswitch.nft
 
 [Install]
 WantedBy=sysinit.target
 EOF
-  systemctl daemon-reload
-  systemctl enable pi-privacy-killswitch.service >/dev/null 2>&1
-  systemctl restart pi-privacy-killswitch.service && killswitch_loaded
+
+  # Debian's nftables.conf normally starts with "flush ruleset". Include
+  # our table in that SAME transaction and suppress the stop-time flush.
+  # Do not enable nftables.service or edit the administrator's config.
+  write_file "${CONF_DIR}/nftables.nft" <<'EOF' || return 1
+include "/etc/nftables.conf"
+include "/etc/pi-privacy/killswitch.nft"
+EOF
+  dir=/etc/systemd/system/nftables.service.d
+  install -d -m 755 "${dir}" || return 1
+  write_file "${dir}/pi-privacy.conf" <<'EOF' || return 1
+[Service]
+ExecStart=
+ExecStart=/usr/sbin/nft -f /etc/pi-privacy/nftables.nft
+ExecReload=
+ExecReload=/usr/sbin/nft -f /etc/pi-privacy/nftables.nft
+ExecStop=
+EOF
+
+  # Ordering alone still lets these services start after a failed nft load.
+  for service in tailscaled unbound pihole-FTL; do
+    dir=/etc/systemd/system/${service}.service.d
+    install -d -m 755 "${dir}" || return 1
+    write_file "${dir}/pi-privacy.conf" <<'EOF' || return 1
+[Unit]
+Requires=pi-privacy-killswitch.service
+After=pi-privacy-killswitch.service
+EOF
+  done
+  systemctl daemon-reload &&
+    systemctl enable --now pi-privacy-killswitch.service >/dev/null &&
+    killswitch_loaded
 }
 
+# Only intentional removal may restore direct egress. Detach the dependent
+# services before stopping the unit so we don't stop Tailscale (and SSH).
 killswitch_off() {
-  systemctl disable --now pi-privacy-killswitch.service >/dev/null 2>&1 || true
-  nft delete table inet pi_privacy >/dev/null 2>&1 || true
-  rm -f "${KILLSWITCH_UNIT}" "${KILLSWITCH_NFT}"
-  systemctl daemon-reload
+  rm -f /etc/systemd/system/{nftables,tailscaled,unbound,pihole-FTL}.service.d/pi-privacy.conf || return 1
+  systemctl daemon-reload || return 1
+  if [[ -f ${KILLSWITCH_UNIT} ]]; then
+    systemctl disable --now pi-privacy-killswitch.service || return 1
+  fi
+  if nft list table inet pi_privacy >/dev/null 2>&1; then
+    nft delete table inet pi_privacy || return 1
+  fi
+  rm -f "${KILLSWITCH_UNIT}" "${KILLSWITCH_NFT}" "${CONF_DIR}/nftables.nft" &&
+    systemctl daemon-reload
 }
 
-killswitch_loaded() { nft list table inet pi_privacy >/dev/null 2>&1; }
+killswitch_loaded() {
+  # Flushing a table can leave empty chains behind.
+  local chain
+  for chain in forward output; do
+    nft list chain inet pi_privacy "${chain}" 2>/dev/null | grep -E 'counter .*drop' >/dev/null || return 1
+  done
+}
+
+require_killswitch() {
+  killswitch_loaded || killswitch_on || {
+    echo "Couldn't load the kill switch. Check sudo nft list table inet pi_privacy before using this exit node." >&2
+    return 1
+  }
+}
 
 killswitch_blocked() {
-  nft list table inet pi_privacy 2>/dev/null | grep -o 'packets [0-9]*' | head -n1 | cut -d' ' -f2
+  nft list table inet pi_privacy 2>/dev/null | awk '{for (i=1; i<NF; i++) if ($i=="packets") total += $(i+1)} END {print total+0}'
 }
 
 # ---------------------------------------------------------------- Mullvad --
@@ -262,6 +340,7 @@ handshake_age() {
 # Moves to another Mullvad server in the same location.
 mullvad_switch_server() {
   local current next host key addr
+  [[ ${PROVIDER} == mullvad ]] && require_killswitch || return 1
   [[ -r ${MULLVAD_RELAYS} && -r ${WG_CONF} ]] || return 1
   current=$(awk -F' = ' '/^PublicKey/ {print $2}' "${WG_CONF}")
   next=$(python3 -I - "${MULLVAD_RELAYS}" "${current}" <<'PY'
@@ -277,9 +356,9 @@ PY
   [[ -n ${host} && -n ${key} && -n ${addr} ]] || return 1
   sed -i -e "s|^PublicKey = .*|PublicKey = ${key}|" \
          -e "s|^Endpoint = .*|Endpoint = ${addr}:51820|" \
-         -e "s|^# Server: .*|# Server: ${host}|" "${WG_CONF}"
+         -e "s|^# Server: .*|# Server: ${host}|" "${WG_CONF}" || return 1
+  systemctl restart wg-quick@mullvad || return 1
   echo "Switched to Mullvad server ${host}."
-  systemctl restart wg-quick@mullvad
 }
 
 mullvad_check_server() {
@@ -309,12 +388,13 @@ script_cmd() { echo "bash ${SCRIPT:-~/pi-privacy/${PROVIDER}.sh}"; }
 watchdog() {
   local ts count _
   [[ -n ${PROVIDER} ]] || return 0
-  [[ -e ${STOPPED} ]] && return 0
+  require_killswitch || return 1
+  [[ -e ${STOPPED} || -e ${PENDING} ]] && return 0
   install -d -m 700 "${RUN_DIR}"
   ts=$(tailscale_state)
   if [[ ${ts} == online ]]; then
     rm -f "${RUN_DIR}/offline-count"
-    [[ ${PROVIDER} == mullvad ]] && mullvad_check_server
+    if [[ ${PROVIDER} == mullvad ]]; then mullvad_check_server || return 1; fi
     return 0
   fi
   [[ ${ts} == offline ]] || return 0     # logged out or stopped: not a network problem
@@ -326,6 +406,7 @@ watchdog() {
   (( count >= 5 )) || return 0
   rm -f "${RUN_DIR}/offline-count"
   echo "Turning $(provider_name) off to see if it is stopping Tailscale."
+  require_killswitch || return 1
   vpn_down
   for _ in $(seq 24); do
     [[ $(tailscale_state) == online ]] && break
@@ -343,33 +424,42 @@ watchdog() {
   fi
 }
 
-# Puts the Pi back to how it was before the VPN was set up.
-undo() {
+# A timed-out setup can still be running (e.g. a slow connection check).
+# Serialize its final commit with the timer. Neither can undo the other.
+setup_lock() {
+  install -d -m 700 "${RUN_DIR}" && exec 9>"${RUN_DIR}/setup.lock" && flock 9
+}
+
+finish_setup() {
+  setup_lock && [[ -e ${PENDING} ]] && killswitch_loaded &&
+    vpn_autostart on &&
+    systemctl enable --now pi-privacy-watchdog.timer &&
+    rm -f "${NOTICE}" "${STOPPED}" "${PENDING}"
+}
+
+stop_vpn() {
   systemctl disable --now pi-privacy-watchdog.timer >/dev/null 2>&1 || true
   vpn_autostart off
   vpn_down
-  killswitch_off
 }
 
-# Puts back vpn.conf from before the setup started, or removes it if there
-# was none. Run after undo, which still needs the new one.
-restore_conf() {
-  if [[ -f ${CONF}.previous ]]; then
-    mv -f "${CONF}.previous" "${CONF}"
-  else
-    rm -f "${CONF}"
-  fi
-}
-
+# Restoring just vpn.conf cannot restore WireGuard's peer or Nord's settings.
+# Keep the attempted location for a retry. Never turn off the firewall here.
 rollback() {
-  echo "The $(provider_name) setup didn't finish in time, so it is being undone."
-  undo
-  restore_conf
-  set_notice "The $(provider_name) setup was undone on $(date '+%-d %b %Y at %H:%M') because it didn't finish, probably because the connection to the Pi dropped. $(provider_name) is off and the kill switch is removed, so devices using this Pi as their exit node are not going through $(provider_name). To try again run: $(script_cmd)"
+  setup_lock || return 1
+  if [[ ${1:-} == timer && ! -e ${PENDING} ]]; then return 0; fi
+  rm -f "${PENDING}" || return 1
+  if ! require_killswitch; then
+    set_notice "Couldn't verify the VPN kill switch. Stop using this exit node and check the firewall locally."
+    return 1
+  fi
+  install -d -m 755 "${STATE_DIR}" && touch "${STOPPED}" || return 1
+  stop_vpn
+  set_notice "$(provider_name) setup didn't finish. The kill switch is still on. Exit traffic and upstream DNS are blocked without the VPN. Retry with: $(script_cmd) ${LOCATION}"
 }
 
 status() {
-  local ts loc blocked age peer
+  local ts loc blocked age
   printf '\n'
   if [[ -z ${PROVIDER} ]]; then
     echo "VPN:          not set up"
@@ -401,7 +491,7 @@ status() {
   esac
   if killswitch_loaded; then
     blocked=$(killswitch_blocked)
-    echo "Kill switch:  on (has blocked ${blocked:-0} packets since the Pi started)"
+    echo "Kill switch:  on (has blocked ${blocked:-0} packets since the last rules load)"
   else
     echo "Kill switch:  off"
   fi
@@ -439,19 +529,21 @@ status() {
 case ${1:-status} in
   status) status ;;
   watchdog) watchdog ;;
-  rollback) rollback ;;
-  undo) undo ;;
-  restore-conf) restore_conf ;;
+  begin) setup_lock && touch "${PENDING}" ;;
+  finish) finish_setup ;;
+  rollback) rollback "${2:-}" ;;
+  uninstall) setup_lock && rm -f "${PENDING}" && stop_vpn && killswitch_off ;;
   notice) notice ;;
-  clear-notice) rm -f "${NOTICE}" "${STOPPED}" ;;
   connected) vpn_connected ;;
-  up) vpn_up ;;
-  down) vpn_down ;;
+  up)
+    if [[ ${2:-} == setup && ! -e ${PENDING} ]]; then exit 1; fi
+    require_killswitch && vpn_up ;;
+  down) require_killswitch && vpn_down ;;
   autostart) vpn_autostart "${2:?on or off}" ;;
   location) vpn_location ;;
   tailscale) tailscale_state ;;
   routes) routes_ok ;;
-  killswitch) case ${2:-} in on) killswitch_on ;; off) killswitch_off ;; *) killswitch_loaded ;; esac ;;
+  killswitch) case ${2:-} in on) killswitch_on ;; "") killswitch_loaded ;; *) exit 2 ;; esac ;;
   switch-server) mullvad_switch_server ;;
   *) echo "Unknown command: $1" >&2; exit 2 ;;
 esac

@@ -77,12 +77,12 @@ vpn_checks_basic() {
 }
 
 # ------------------------------------------------------------- the guard --
-# A timer that undoes the setup if it doesn't finish, for example because the
+# A timer that stops the VPN if it doesn't finish, for example because the
 # connection to the Pi dropped halfway. Finishing the setup cancels it.
 arm_guard() {
   disarm_guard
   sudo systemd-run --quiet --unit="${GUARD}" --on-active="${GUARD_MINUTES}min" \
-    --timer-property=AccuracySec=1s "${HELPER}" rollback
+    --timer-property=AccuracySec=1s "${HELPER}" rollback timer
 }
 
 disarm_guard() {
@@ -90,21 +90,18 @@ disarm_guard() {
   sudo systemctl reset-failed "${GUARD}.timer" "${GUARD}.service" >/dev/null 2>&1 || true
 }
 
-# If the setup stops partway (an error, Ctrl+C or a dropped connection), put
-# the Pi back the way it was.
+# Ctrl+C, a failed check and a dropped SSH connection use the same safe path.
 on_exit() {
   local status=$?
   if [[ ${SETUP_RUNNING} == true ]]; then
     SETUP_RUNNING=false
     printf '\n'
-    if sudo -n "${HELPER}" undo >/dev/null 2>&1; then
-      sudo -n "${HELPER}" restore-conf >/dev/null 2>&1 || true
+    if sudo -n "${HELPER}" rollback; then
       disarm_guard
-      note "${PROVIDER_NAME} is switched off again and the kill switch is removed, so the Pi"
-      note "works like it did before. Devices using it as their exit node are not going"
-      note "through ${PROVIDER_NAME}. To try again, run this script again."
+      note "The kill switch stays on. Exit traffic and upstream DNS are blocked"
+      note "without ${PROVIDER_NAME}. Retry with: bash ${PROVIDER}.sh start"
     else
-      note "Couldn't undo the changes right now. The Pi undoes them by itself within ${GUARD_MINUTES} minutes."
+      note "Couldn't verify protection. Stop using this exit node and check the Pi locally."
     fi
   fi
   return "${status}"
@@ -113,17 +110,19 @@ on_exit() {
 # ---------------------------------------------------------- installation --
 install_helper() {
   sudo install -d -m 755 "${CONF_DIR}"
-  sudo install -m 755 "${HERE}/lib/pi-privacy-vpn" "${HELPER}"
+  sudo install -m 755 "${HERE}/lib/pi-privacy-vpn" "${HELPER}.new"
+  sudo mv -f "${HELPER}.new" "${HELPER}"
 }
 
 write_vpn_conf() {
-  sudo tee "${VPN_CONF}" >/dev/null <<EOF
+  sudo tee "${VPN_CONF}.new" >/dev/null <<EOF
 # Written by pi-privacy. Which VPN this Pi sends exit node traffic through.
 PROVIDER=${PROVIDER}
 IFACE=${IFACE}
 LOCATION=$1
 SCRIPT=${HERE}/${PROVIDER}.sh
 EOF
+  sudo mv -f "${VPN_CONF}.new" "${VPN_CONF}"
 }
 
 install_watchdog() {
@@ -180,6 +179,11 @@ vpn_setup() {
     die "This Pi already uses $(provider_name_of "${current}"), and only one VPN can be used at a time. Remove it first with:  bash ${current}.sh remove"
   fi
   install_helper
+  # Upgrade existing protection before even the offline recovery path can
+  # disconnect a tunnel. Keep the old tunnel running if the refresh fails.
+  if [[ -n ${current} ]]; then
+    helper killswitch on || die "Couldn't refresh the kill switch. Check the Pi locally."
+  fi
   if ! tailscale_online; then
     if [[ ${current} == "${PROVIDER}" ]] && helper connected; then
       note "Tailscale is offline. Switching ${PROVIDER_NAME} off to see if that helps."
@@ -197,27 +201,26 @@ vpn_setup() {
     curl ca-certificates gnupg nftables python3 dnsutils iproute2
   provider_install
 
-  provider_prepare "${location}"
+  # First sign-in can take a while. On an existing installation, prepare
+  # changes the live provider settings and must be inside the safety timer.
+  if [[ -z ${current} ]]; then provider_prepare "${location}"; fi
 
   say "Switching on the kill switch and connecting"
-  note "If your connection to the Pi drops in the next few minutes, just wait."
-  note "The Pi undoes everything by itself if the setup doesn't finish within ${GUARD_MINUTES} minutes."
-  sudo systemctl stop pi-privacy-watchdog.timer >/dev/null 2>&1 || true
-  # Keep the current settings, so a setup that doesn't finish can put them back.
-  if [[ -f ${VPN_CONF} ]]; then
-    sudo cp -p "${VPN_CONF}" "${VPN_CONF}.previous"
-  else
-    sudo rm -f "${VPN_CONF}.previous"
-  fi
-  write_vpn_conf "${location}"
+  note "If setup doesn't finish within ${GUARD_MINUTES} minutes the Pi stops the VPN."
+  note "The kill switch stays on, including for upstream DNS."
+  sudo systemctl stop pi-privacy-watchdog.timer pi-privacy-watchdog.service >/dev/null 2>&1 || true
   install_watchdog
+  write_vpn_conf "${location}"
+  if [[ -z ${current} ]]; then
+    helper killswitch on || die "Couldn't install the kill switch. Don't use this exit node until setup succeeds."
+  fi
+  helper begin
   SETUP_RUNNING=true
   trap on_exit EXIT
   arm_guard || die "Couldn't start the safety timer."
-  helper killswitch on || die "Couldn't switch on the kill switch."
-  note "Kill switch on. Exit node traffic can now only leave through ${PROVIDER_NAME}."
+  if [[ -n ${current} ]]; then provider_prepare "${location}"; fi
 
-  if ! helper up; then
+  if ! helper up setup; then
     provider_trouble
     die "${PROVIDER_NAME} couldn't connect to ${location}."
   fi
@@ -252,17 +255,9 @@ vpn_setup() {
   note "Pi-hole answers on ${ts_ip}."
 
   say "Finishing up"
-  helper autostart on || die "Couldn't make ${PROVIDER_NAME} connect when the Pi starts."
-  sudo systemctl enable --now pi-privacy-watchdog.timer >/dev/null 2>&1 ||
-    die "Couldn't start the watchdog."
-  helper clear-notice
+  helper finish || die "Setup timed out or couldn't enable VPN protection and the watchdog."
   SETUP_RUNNING=false
   disarm_guard
-  sudo rm -f "${VPN_CONF}.previous"
-  if systemctl is-active --quiet "${GUARD}.timer"; then
-    note "Couldn't cancel the safety timer. Run this to stop it undoing the setup:"
-    note "  sudo systemctl stop ${GUARD}.timer"
-  fi
   note "${PROVIDER_NAME} connects by itself whenever the Pi starts."
   note "A watchdog checks every 2 minutes that ${PROVIDER_NAME} and Tailscale get along."
 
@@ -274,8 +269,8 @@ ${PROVIDER_NAME}, and websites see an address in ${where}.
   your device → Tailscale → this Pi → ${PROVIDER_NAME} → internet
 
 If ${PROVIDER_NAME} drops, the kill switch blocks exit node traffic until it's back,
-so nothing goes out through the apartment network. Ad blocking keeps working on
-every device with Tailscale on, whether or not it uses the exit node.
+including upstream DNS for all devices using Pi-hole. Local and cached DNS
+answers may still work while the VPN is down.
 
 Useful commands:
   bash ${PROVIDER}.sh status       check how it's going
@@ -302,9 +297,8 @@ vpn_remove() {
   fi
   say "Removing ${PROVIDER_NAME}"
   disarm_guard
-  if [[ -x ${HELPER} ]]; then
-    helper undo
-  fi
+  install_helper
+  helper uninstall
   provider_remove
   sudo systemctl disable --now pi-privacy-watchdog.timer >/dev/null 2>&1 || true
   sudo rm -f /etc/systemd/system/pi-privacy-watchdog.service /etc/systemd/system/pi-privacy-watchdog.timer \
