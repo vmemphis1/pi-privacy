@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# All state lives under the test root. No real sudo, systemd or network tools.
+set -eu
+cd "${ROOT:?}"
+echo "${0##*/} $*" >> log
+case ${0##*/} in
+  sudo)
+    [[ $1 != -v ]] || exit 0
+    if [[ $1 == -n ]]; then shift; fi
+    exec env "$@" ;;
+  id)
+    case $2 in unbound) echo 65534 ;; pihole) echo 123 ;; *) exit 1 ;; esac ;;
+  nft)
+    case $1 in
+      -c) [[ ! -e fail-nft ]] ;;
+      -f) cp "$2" active ;;
+      list)
+        if [[ $2 == chain ]]; then sed -n "/chain $5 {/,/^\s*}/p" active
+        else cat active; fi ;;
+      delete) [[ -e removing ]] || touch leak; rm -f active ;;
+      *) exit 1 ;;
+    esac ;;
+  systemctl)
+    case "$*" in
+      'restart wg-quick@mullvad') [[ ! -e fail-up ]] && touch connected || exit 1 ;;
+      'stop wg-quick@mullvad') [[ -e active ]] || touch leak; rm -f connected ;;
+      'enable --now pi-privacy-watchdog.timer') touch watchdog ;;
+      *'pi-privacy-watchdog.timer'*) rm -f watchdog ;;
+      'enable --now pi-privacy-killswitch.service') touch enabled ;;
+      'disable --now pi-privacy-killswitch.service') rm -f enabled ;;
+    esac ;;
+  systemd-run)
+    printf '%s\n' "${@: -3}" > timer ;;
+  tailscale)
+    if [[ $1 == ip ]]; then
+      echo 100.64.0.1
+    elif [[ -e offline && -e connected ]]; then
+      echo '{"BackendState":"Running","Self":{"Online":false}}'
+    else
+      echo '{"BackendState":"Running","Self":{"Online":true},"Peer":{"p":{"TailscaleIPs":["100.64.0.2"]}}}'
+    fi ;;
+  ip)
+    case "$*" in
+      'link show mullvad') [[ -e connected ]] ;;
+      *'iif tailscale0') echo "exit dev ${ROUTE:-${TUNNEL}}" ;;
+      *'mark 0x80000') echo 'direct dev eth0' ;;
+      *'get 100.64.0.2') echo 'peer dev tailscale0' ;;
+    esac ;;
+  wg) echo "key $(date +%s)" ;;
+  nordvpn)
+    case $1 in
+      status) if [[ -e connected ]]; then echo 'Status: Connected'; else echo 'Status: Disconnected'; fi ;;
+      settings) printf 'Technology: NordLynx\nFirewall: disabled\nLAN Discovery: enabled\n' ;;
+      connect) [[ ! -e fail-up ]] && touch connected || exit 1 ;;
+      disconnect) [[ -e active ]] || touch leak; rm -f connected ;;
+    esac ;;
+  curl)
+    case "$*" in
+      *relays*) cat relays ;;
+      *) echo '{"protected":true,"mullvad_exit_ip":true,"country":"Japan"}' ;;
+    esac ;;
+  dig) echo 192.0.2.1 ;;
+  apt-get|pihole|modprobe|sysctl) ;;
+  *) exit 1 ;;
+esac

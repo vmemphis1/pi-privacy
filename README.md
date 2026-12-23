@@ -53,7 +53,7 @@ cd ~/pi-privacy && git pull && bash install.sh
 
 Running the installer again is safe. It keeps your Pi-hole settings, blocklists and password, and just checks and repairs the setup. To update Pi-hole itself, run `sudo pihole -up`.
 
-If you set up a VPN below, run its script again after updating too, for example `bash nordvpn.sh`. It keeps your sign in and location.
+If you set up a VPN below, run its script again after updating too, for example `bash nordvpn.sh start` or `bash mullvad.sh start`. The `start` command reuses the saved location. A bare script name selects Australia.
 
 ## Hide your traffic with a VPN (optional)
 
@@ -103,11 +103,13 @@ Other examples are `au-syd`, `Sydney` and `au-syd-wg-001`. Mullvad's own app wou
 
 ### How the VPN setup keeps things safe
 
-- **Kill switch.** If the VPN drops, traffic from devices using the Pi as their exit node is blocked until it's back. Nothing goes out through the apartment network in the meantime.
-- **Tailscale keeps working.** Tailscale's own connection stays outside the VPN, so you can always reach the Pi.
-- **Safety timer.** The script checks that everything works before it finishes. If a check fails, or your connection to the Pi drops halfway, the Pi undoes the change by itself within 10 minutes and goes back to how it was.
-- **Watchdog.** Every 2 minutes the Pi checks that the VPN and Tailscale get along. If the VPN ever stops Tailscale from connecting, it switches the VPN off, keeps the kill switch on, and leaves a note you see the next time you log in. With Mullvad, it also moves to another server if the current one stops answering.
-- **Ad blocking keeps working** on every device, whether it uses the exit node or not, and whether the VPN is up or not.
+- **Exit traffic.** The Pi only forwards internet traffic arriving on `tailscale0` through the chosen VPN interface and only over IPv4. Other public routes, including IPv6, are blocked even while changing servers. Traffic back to the tailnet is allowed.
+- **DNS.** Pi-hole can still answer locally and use Unbound on the Pi. The kill switch separately blocks upstream DNS outside the IPv4 tunnel for the `pihole` and `unbound` accounts (TCP and UDP ports 53 and 853). When the VPN is down, cached answers and local blocking can still work. New lookups may fail for **every device using Pi-hole**, including those without the exit node.
+- **Management.** Tailscale's own connection and the Pi's normal system resolver can use the local network so the Pi can reconnect. Keep the Pi's `--accept-dns=false` setting from the installer.
+- **Failed setup.** Once protection is installed, a failed check or the 10-minute safety timer stops the VPN and leaves the kill switch in place. The last attempted location is saved for a retry. A failed refresh of existing rules stops setup before disconnecting the working VPN. On first install, wait for successful setup before selecting the exit node.
+- **Watchdog.** Every 2 minutes the Pi checks the VPN and Tailscale. If the VPN is keeping Tailscale offline, it stops the VPN and leaves a login notice. With Mullvad it also tries another matching server if the current one stops answering.
+
+See [Check one client and recover after a failure](#check-one-client-and-recover-after-a-failure) before relying on the exit node.
 
 ### Everyday commands
 
@@ -129,10 +131,32 @@ Switch the VPN off and remove it:
 bash nordvpn.sh remove
 ```
 
-For Mullvad, use `mullvad.sh` in the same way. Removing NordVPN signs the Pi out and uninstalls the app. Removing Mullvad offers to take the Pi off your Mullvad account, which frees the device slot.
+**Only use `remove` if you want direct internet access through the Pi again.** It deliberately removes both protections. For Mullvad, use `mullvad.sh` in the same way. Removing NordVPN signs the Pi out and uninstalls the app. Removing Mullvad offers to take the Pi off your Mullvad account, which frees the device slot.
 
-### Good to know
+### Check one client and recover after a failure
 
-- Only IPv4 goes through the VPN. Apps fall back to IPv4 by themselves, so you shouldn't notice.
-- Some websites block VPN addresses. If one won't load, turn off the exit node on that device for a moment.
-- The Pi's own updates may still look up website names through the apartment network. Your devices' lookups always go through Pi-hole and Unbound, which use the VPN.
+Use a maintenance window with just one test client. Keep local access to the Pi in case a service fails at boot. The outage test interrupts uncached lookups for everyone using this DNS server. Examples use Mullvad. Substitute `nordvpn.sh` for NordVPN.
+
+1. On the Pi run `bash mullvad.sh status`, `tailscale ip -4` and `sudo nft list table inet pi_privacy`. Check the provider, Tailscale, routing and both firewall chains. On the client choose the Pi as exit node, use Tailscale DNS, and disable other proxies and browser DNS overrides for the test. Replace the sample address below with the Pi's Tailscale IP.
+
+   ```bash
+   PI=100.64.0.1
+   tailscale ping "$PI"
+   dig @"$PI" example.com A +time=4 +tries=1
+   curl --noproxy '*' -4 --max-time 8 https://1.1.1.1/cdn-cgi/trace
+   curl --noproxy '*' -6 --max-time 8 'https://[2606:4700:4700::1111]/cdn-cgi/trace'
+   ```
+
+   Expect a DNS answer and a VPN IPv4 address in the `ip=` line. Verify the client at [Mullvad's check](https://mullvad.net/check) or [NordVPN's IP check](https://nordvpn.com/what-is-my-ip/). The IPv6 connection must fail. The two numeric URLs test connectivity independently of DNS.
+
+2. Keep the exit node selected. On the Pi run `sudo pi-privacy-vpn rollback` to simulate an interrupted setup. This stops the VPN and disables its automatic restart. Restart the DNS services with `sudo systemctl restart unbound pihole-FTL` to clear caches. Repeat the client probes. Tailscale ping and SSH to the Pi's Tailscale IP should still work. **Neither numeric URL should connect** and a fresh lookup should time out or fail. Compare `sudo nft list table inet pi_privacy` before and after the probes. Expect drops in both `forward` and `output`. If in doubt, capture on the Pi's physical uplink with `sudo tcpdump -ni wlan0 'port 53 or port 853 or host 1.1.1.1 or host 2606:4700:4700::1111'` (change `wlan0` as needed). Look for the test queries or direct connections. Unrelated Pi system lookups can still appear.
+3. With the VPN still down, run `sudo systemctl reload pi-privacy-killswitch` and repeat the probes. Reboot the Pi during the maintenance window and repeat when Tailscale returns. Check `sudo journalctl -b -u pi-privacy-killswitch -u tailscaled -u unbound -u pihole-FTL`. The firewall must start before those services, even without a tunnel.
+4. Recover with `bash mullvad.sh start` or specify a known working location, for example `bash mullvad.sh jp` or `bash nordvpn.sh Japan`. Repeat step 1. During a server change repeat the IPv4 probe. Stop immediately if you see an ISP address. If a probe leaks, stop using the Pi for exit traffic and DNS until repaired. Do not use `remove` as a recovery step.
+
+If the firewall fails at boot, Tailscale, Pi-hole and Unbound are intentionally held back. From the Pi's console check `sudo journalctl -b -u pi-privacy-killswitch`, fix the reported error, then run `sudo pi-privacy-vpn killswitch on` and `sudo systemctl start tailscaled unbound pihole-FTL`. Retry step 4.
+
+### Firewall and test notes
+
+- The installer adds systemd drop-ins for the three dependent services and Debian's `nftables.service`. The latter loads `/etc/nftables.conf` and the Pi Privacy table together on start and reload, and skips the global stop-time flush. It does not enable that service. Review any custom firewall units before installing. Direct ruleset flushes or loading `/etc/nftables.conf` by hand can bypass these protections.
+- These rules cover the installer's DNS configuration. Rerun the provider script after changes to service account IDs. A custom DNS proxy, a different upstream port, or traffic outside this exit node needs separate verification.
+- Run `bash tests/vpn.sh` as a normal user for both providers with mock commands and temporary files. On Linux with nftables, iproute2, veth and unprivileged user namespaces, `bash tests/vpn.sh --netns` also loads the generated rules and probes DNS in isolated network namespaces. Neither test needs VPN credentials.
